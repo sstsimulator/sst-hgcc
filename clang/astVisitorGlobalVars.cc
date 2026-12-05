@@ -562,7 +562,10 @@ SkeletonASTVisitor::setupFunctionStaticC(VarDecl* D, const std::string& scopePre
     + "*)(*ptr_sst_hg_" + var.scopeUniqueVarName + "); "
    "if (sst_hg_" + var.scopeUniqueVarName + " == 0){ "
    "  sst_hg_" + var.scopeUniqueVarName + " = (" + var.typeStr + "*) malloc(sizeof(" + var.typeStr + ")); "
-   "  *ptr_sst_hg_" + var.scopeUniqueVarName + " = sst_hg_" + var.scopeUniqueVarName + "; }";
+   "  *ptr_sst_hg_" + var.scopeUniqueVarName + " = sst_hg_" + var.scopeUniqueVarName + "; ";
+  // A function-local static is initialized once, on first use: the
+  // initializer must live inside the allocation branch, not run on every call.
+  // Statics without an initializer are zero-initialized in C.
   if (var.arrayInfo && D->hasInit()){
     //create a temp that is the original object initialzed
     //the *x = expr syntax is not valid for certain initializations
@@ -574,7 +577,11 @@ SkeletonASTVisitor::setupFunctionStaticC(VarDecl* D, const std::string& scopePre
   } else if (D->hasInit()){
     initText += "*sst_hg_" + var.scopeUniqueVarName + " = ("
         + var.typeStr + ") " + printWithGlobalsReplaced(D->getInit()) + ";";
+  } else {
+    initText += "__builtin_memset(sst_hg_" + var.scopeUniqueVarName + ", 0, sizeof("
+        + var.typeStr + "));";
   }
+  initText += " }";
 
   delayedInsertAfter(D, initText);
   registerGlobalReplacement(D, &var);
