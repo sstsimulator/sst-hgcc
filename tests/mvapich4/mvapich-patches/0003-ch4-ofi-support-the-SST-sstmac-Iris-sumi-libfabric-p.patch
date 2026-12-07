@@ -1,0 +1,193 @@
+From 655205253dee3ae5c52050448c7d1e0721ea2383 Mon Sep 17 00:00:00 2001
+From: "Justin M. LaPre" <jmlapre@sandia.gov>
+Date: Thu, 3 Dec 2026 12:18:03 -0700
+Subject: [PATCH 3/4] ch4/ofi: support the SST "sstmac" (Iris sumi) libfabric
+ provider
+
+The sumi provider advertises more than it implements. Several entry points
+are stubs that return FI_SUCCESS without creating anything.
+
+- init_settings.c: sstmac preset. Disable AV_TABLE (sumi returns its own
+  fi_addr values, not sequential indices), scalable endpoints, shared
+  contexts, RMA (falls back to active messages), atomics, triggered ops
+  and hmem, unless the user set the corresponding CVAR explicitly.
+- Bind the CQ without FI_SELECTIVE_COMPLETION for sstmac (sumi rejects
+  it). This is equivalent here: with native RMA off, every MPICH op carries
+  FI_COMPLETION, and injects never complete.
+- fi_cntr_open is a stub that never writes *cntr. Pre-clear the output and
+  skip binding/closing a NULL rma_cmpl_cntr (previously an uninitialized
+  pointer, which segfaulted alltoall/reduce_scatter).
+- try_open_shared_av: if the provider ignores the named read-only attach
+  and returns an unmapped AV (map_addr == 0), close it and fall back to a
+  local AV.
+
+Behavior for other providers is unchanged.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ src/mpid/ch4/netmod/ofi/init_settings.c | 19 +++++++++
+ src/mpid/ch4/netmod/ofi/ofi_init.c      | 52 ++++++++++++++++++++-----
+ 2 files changed, 61 insertions(+), 10 deletions(-)
+
+diff --git a/src/mpid/ch4/netmod/ofi/init_settings.c b/src/mpid/ch4/netmod/ofi/init_settings.c
+index a76757d..57bb400 100644
+--- a/src/mpid/ch4/netmod/ofi/init_settings.c
++++ b/src/mpid/ch4/netmod/ofi/init_settings.c
+@@ -308,6 +308,25 @@ void MPIDI_OFI_init_settings(MPIDI_OFI_capabilities_t * p_settings, const char *
+                           MPIR_CVAR_CH4_OFI_NUM_OPTIMIZED_MEMORY_REGIONS);
+     UPDATE_SETTING_BY_CAP(enable_hmem, MPIR_CVAR_CH4_OFI_ENABLE_HMEM);
+     UPDATE_SETTING_BY_CAP(enable_mr_hmem, MPIR_CVAR_CH4_OFI_ENABLE_MR_HMEM);
++
++    /* SST "sstmac" (Iris sumi) provider: it advertises scalable endpoints,
++     * shared tx contexts, counters, RMA and atomics, but those entry points are
++     * stubs that return FI_SUCCESS without creating anything. Disable them
++     * unless the user explicitly set the CVAR. RMA falls back to active
++     * messages. */
++    if (prov_name && !strcmp(prov_name, "sstmac")) {
++#define SSTMAC_DISABLE(cap, CVAR) do { if ((CVAR) == -1) p_settings->cap = 0; } while (0)
++        /* sumi returns its own fi_addr values, not sequential AV-table indices */
++        SSTMAC_DISABLE(enable_av_table, MPIR_CVAR_CH4_OFI_ENABLE_AV_TABLE);
++        SSTMAC_DISABLE(enable_scalable_endpoints, MPIR_CVAR_CH4_OFI_ENABLE_SCALABLE_ENDPOINTS);
++        SSTMAC_DISABLE(enable_shared_contexts, MPIR_CVAR_CH4_OFI_ENABLE_SHARED_CONTEXTS);
++        SSTMAC_DISABLE(enable_rma, MPIR_CVAR_CH4_OFI_ENABLE_RMA);
++        SSTMAC_DISABLE(enable_atomics, MPIR_CVAR_CH4_OFI_ENABLE_ATOMICS);
++        SSTMAC_DISABLE(enable_triggered, MPIR_CVAR_CH4_OFI_ENABLE_TRIGGERED);
++        SSTMAC_DISABLE(enable_hmem, MPIR_CVAR_CH4_OFI_ENABLE_HMEM);
++        SSTMAC_DISABLE(enable_mr_hmem, MPIR_CVAR_CH4_OFI_ENABLE_MR_HMEM);
++#undef SSTMAC_DISABLE
++    }
+ }
+ 
+ #define CHECK_CAP(setting, cond_bad) \
+diff --git a/src/mpid/ch4/netmod/ofi/ofi_init.c b/src/mpid/ch4/netmod/ofi/ofi_init.c
+index 1d6658a..0688d1d 100644
+--- a/src/mpid/ch4/netmod/ofi/ofi_init.c
++++ b/src/mpid/ch4/netmod/ofi/ofi_init.c
+@@ -1249,6 +1249,19 @@ static int open_local_av(struct fid_domain *p_domain, struct fid_av **p_av);
+  *
+  * Each nic will restart its vci indexing. This allows each VNI to use any nic if desired.
+  */
++/* The SST "sstmac" (Iris sumi) provider rejects FI_SELECTIVE_COMPLETION and
++ * always generates completions. Outside native RMA (disabled for sstmac in
++ * init_settings.c) every MPICH op carries FI_COMPLETION and injects never
++ * complete, so binding without the flag is equivalent there. */
++static uint64_t cq_selective_flag(int nic)
++{
++    const struct fi_info *p = MPIDI_OFI_global.prov_use[nic];
++    if (p && p->fabric_attr && p->fabric_attr->prov_name &&
++        !strcmp(p->fabric_attr->prov_name, "sstmac"))
++        return 0;
++    return FI_SELECTIVE_COMPLETION;
++}
++
+ static int create_vci_context(int vci, int nic)
+ {
+     int mpi_errno = MPI_SUCCESS;
+@@ -1277,7 +1290,7 @@ static int create_vci_context(int vci, int nic)
+      */
+     struct fid_domain *domain;
+     struct fid_av *av;
+-    struct fid_cntr *rma_cmpl_cntr;
++    struct fid_cntr *rma_cmpl_cntr = NULL;
+     struct fid_cq *cq;
+ 
+     struct fid_ep *ep;
+@@ -1302,8 +1315,10 @@ static int create_vci_context(int vci, int nic)
+     } else {
+         MPIDI_OFI_CALL(fi_endpoint(domain, prov_use, &ep, NULL), ep);
+         MPIDI_OFI_CALL(fi_ep_bind(ep, &av->fid, 0), bind);
+-        MPIDI_OFI_CALL(fi_ep_bind(ep, &cq->fid, FI_SEND | FI_RECV | FI_SELECTIVE_COMPLETION), bind);
+-        MPIDI_OFI_CALL(fi_ep_bind(ep, &rma_cmpl_cntr->fid, FI_READ | FI_WRITE), bind);
++        MPIDI_OFI_CALL(fi_ep_bind(ep, &cq->fid, FI_SEND | FI_RECV | cq_selective_flag(nic)), bind);
++        /* NULL if the provider's fi_cntr_open is a stub (SST sumi) */
++        if (rma_cmpl_cntr)
++            MPIDI_OFI_CALL(fi_ep_bind(ep, &rma_cmpl_cntr->fid, FI_READ | FI_WRITE), bind);
+         MPIDI_OFI_CALL(fi_enable(ep), ep_enable);
+         tx = ep;
+         rx = ep;
+@@ -1344,9 +1359,11 @@ static int create_vci_context(int vci, int nic)
+         } else {
+             MPIDI_OFI_CALL(fi_endpoint(domain, prov_use, &ep, NULL), ep);
+             MPIDI_OFI_CALL(fi_ep_bind(ep, &av->fid, 0), bind);
+-            MPIDI_OFI_CALL(fi_ep_bind(ep, &cq->fid, FI_SEND | FI_RECV | FI_SELECTIVE_COMPLETION),
++            MPIDI_OFI_CALL(fi_ep_bind(ep, &cq->fid, FI_SEND | FI_RECV | cq_selective_flag(nic)),
+                            bind);
+-            MPIDI_OFI_CALL(fi_ep_bind(ep, &rma_cmpl_cntr->fid, FI_READ | FI_WRITE), bind);
++            /* NULL if the provider's fi_cntr_open is a stub (SST sumi) */
++            if (rma_cmpl_cntr)
++                MPIDI_OFI_CALL(fi_ep_bind(ep, &rma_cmpl_cntr->fid, FI_READ | FI_WRITE), bind);
+             MPIDI_OFI_CALL(fi_enable(ep), ep_enable);
+         }
+     } else {
+@@ -1403,13 +1420,15 @@ static int destroy_vci_context(int vci, int nic)
+ 
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].ep->fid), epclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].av->fid), avclose);
+-        MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
++        if (MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr)
++            MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].domain->fid), domainclose);
+     } else {    /* normal endpoint */
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].ep->fid), epclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].cq->fid), cqclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].av->fid), avclose);
+-        MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
++        if (MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr)
++            MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].domain->fid), domainclose);
+     }
+ 
+@@ -1421,7 +1440,8 @@ static int destroy_vci_context(int vci, int nic)
+         if (vci == 0) {
+             MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].ep->fid), epclose);
+             MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].av->fid), avclose);
+-            MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
++            if (MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr)
++                MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
+             MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].domain->fid), domainclose);
+         }
+     } else {    /* normal endpoint */
+@@ -1429,7 +1449,8 @@ static int destroy_vci_context(int vci, int nic)
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].ep->fid), epclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].cq->fid), cqclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].av->fid), avclose);
+-        MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
++        if (MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr)
++            MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].rma_cmpl_cntr->fid), cntrclose);
+         MPIDI_OFI_CALL(fi_close(&MPIDI_OFI_global.ctx[ctx_num].domain->fid), domainclose);
+     }
+ #endif
+@@ -1488,6 +1509,9 @@ static int create_vci_domain(struct fid_domain **p_domain, struct fid_av **p_av,
+     } else {
+         cntr_attr.wait_obj = FI_WAIT_NONE;
+     }
++    /* Stub providers (SST sumi) return FI_SUCCESS without writing *p_cntr;
++     * pre-clear so callers' NULL checks see NULL, not stack garbage. */
++    *p_cntr = NULL;
+     MPIDI_OFI_CALL(fi_cntr_open(domain, &cntr_attr, p_cntr, NULL), openct);
+ 
+   fn_exit:
+@@ -1535,7 +1559,7 @@ static int create_sep_tx(struct fid_ep *ep, int idx, struct fid_ep **p_tx,
+     tx_attr.caps |= FI_NAMED_RX_CTX;    /* Required for scalable endpoints indexing */
+ 
+     MPIDI_OFI_CALL(fi_tx_context(ep, idx, &tx_attr, p_tx, NULL), ep);
+-    MPIDI_OFI_CALL(fi_ep_bind(*p_tx, &cq->fid, FI_SEND | FI_SELECTIVE_COMPLETION), bind);
++    MPIDI_OFI_CALL(fi_ep_bind(*p_tx, &cq->fid, FI_SEND | cq_selective_flag(nic)), bind);
+     MPIDI_OFI_CALL(fi_ep_bind(*p_tx, &cntr->fid, FI_WRITE | FI_READ), bind);
+     MPIDI_OFI_CALL(fi_enable(*p_tx), ep_enable);
+ 
+@@ -1602,6 +1626,14 @@ static int try_open_shared_av(struct fid_domain *domain, struct fid_av **p_av, i
+     av_attr.map_addr = 0;
+ 
+     if (0 == fi_av_open(domain, &av_attr, p_av, NULL)) {
++        if (av_attr.map_addr == 0) {
++            /* Provider ignored the named read-only attach (e.g. the SST sumi
++             * provider accepts any attr) and returned a fresh AV with no
++             * mapping. Treat as "no shared AV" and fall back to a local AV. */
++            fi_close(&(*p_av)->fid);
++            *p_av = NULL;
++            return 0;
++        }
+         /* TODO - the copy from the pre-existing av map into the 'MPIDI_OFI_AV' */
+         /* is wasteful and should be changed so that the 'MPIDI_OFI_AV' object  */
+         /* directly references the mapped fi_addr_t array instead               */

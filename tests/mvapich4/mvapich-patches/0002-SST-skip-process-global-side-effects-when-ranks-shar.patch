@@ -1,0 +1,64 @@
+From 8d393b6b8ac2dc4a19c8e183d845400e3fa8845f Mon Sep 17 00:00:00 2001
+From: "Justin M. LaPre" <jmlapre@sandia.gov>
+Date: Thu, 3 Dec 2026 12:18:03 -0700
+Subject: [PATCH 2/4] SST: skip process-global side effects when ranks share a
+ process
+
+Under SST/Mercury every MPI rank is a user-level thread inside the single
+simulator process.
+
+- mpir_pmi.c: don't register the atexit PMI finalizer. It would run after
+  the simulation (and Iris PMI) has been torn down. MPI_Finalize still
+  finalizes PMI.
+- ofi_init.c: skip mallopt(). It would reconfigure the allocator for the
+  whole simulator (all ranks plus SST itself).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ src/mpid/ch4/netmod/ofi/ofi_init.c | 4 ++++
+ src/util/mpir_pmi.c                | 7 +++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/mpid/ch4/netmod/ofi/ofi_init.c b/src/mpid/ch4/netmod/ofi/ofi_init.c
+index b860200..1d6658a 100644
+--- a/src/mpid/ch4/netmod/ofi/ofi_init.c
++++ b/src/mpid/ch4/netmod/ofi/ofi_init.c
+@@ -724,12 +724,16 @@ int MPIDI_OFI_init_local(int *tag_bits)
+     setenv("FI_UNIVERSE_SIZE", fi_env_str_buf, 1);
+ 
+     /* set malloc options to get better cache behaviour */
++#if !defined(SST_HG_USE_MERCURY_PTHREAD)
++    /* Skipped under SST/Mercury: mallopt would reconfigure the allocator of the
++     * whole simulator process (all ranks plus SST itself), not just this rank. */
+     if (!MPIR_CVAR_MALLOC_ENABLE_MMAP) {
+         mallopt(M_MMAP_MAX, 0);
+     }
+     if (MPIR_CVAR_MALLOC_HEAP_STEP > 0) {
+         mallopt(M_TOP_PAD, MPIR_CVAR_MALLOC_HEAP_STEP);
+     }
++#endif
+ 
+     /* -------------------------------- */
+     /* Create the id to object maps     */
+diff --git a/src/util/mpir_pmi.c b/src/util/mpir_pmi.c
+index 9aff4e3..ef200f0 100644
+--- a/src/util/mpir_pmi.c
++++ b/src/util/mpir_pmi.c
+@@ -160,10 +160,17 @@ int MPIR_pmi_init(void)
+     }
+ 
+     if (!pmi_connected) {
++#if !defined(SST_HG_USE_MERCURY_PTHREAD)
+         /* Register finalization of PM connection in exit handler */
+         mpi_errno = atexit(MPIR_pmi_finalize_on_exit);
+         MPIR_ERR_CHKANDJUMP1(mpi_errno != 0, mpi_errno, MPI_ERR_OTHER,
+                              "**atexit_pmi_finalize", "**atexit_pmi_finalize %d", mpi_errno);
++#else
++        /* Under SST/Mercury every rank shares the simulator process: an atexit
++         * handler would run after the simulation (and Iris PMI) is torn down.
++         * MPI_Finalize still finalizes PMI. */
++        (void) MPIR_pmi_finalize_on_exit;
++#endif
+ 
+         pmi_connected = true;
+     }

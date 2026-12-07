@@ -1,0 +1,136 @@
+From c171d70dfb018909daaececc67dc43db1c3f74ef Mon Sep 17 00:00:00 2001
+From: "Justin M. LaPre" <jmlapre@sandia.gov>
+Date: Thu, 3 Dec 2026 12:18:03 -0700
+Subject: [PATCH 1/4] SST: source portability fixes for hgcc (SST/Mercury
+ compiler)
+
+hgcc rewrites global and static variables into per-rank storage. These
+changes avoid constructs it can't handle:
+
+- json-c strerror_override.c, errhan/dynerrutil.c: give the anonymous-struct
+  globals a struct tag (hgcc can't rewrite globals of anonymous struct type).
+- coll_impl.h, ch4_types.h: declare MPII_/MPIDI_coll_generic_json as const
+  to match the generated definitions in csel_json_autogen.c. hgcc treats
+  const and non-const globals differently, so the mismatch breaks linking.
+- hwloc misc.c: don't use program_invocation_name; under hgcc it becomes an
+  undefined __offset_* reference in the app DSO.
+- mpl_thread_posix.c: skip pthread_setaffinity_np; Mercury threads aren't
+  OS threads.
+- mpir_strerror.c: configure probes the GNU strerror_r, but the build sees
+  the POSIX one, so STRERROR_R_CHAR_P is unreliable. Use _Generic to
+  handle both.
+
+All guarded by SST_HG_USE_MERCURY_PTHREAD, except the struct tags and
+const fixes, which are correct C everywhere.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ modules/hwloc/hwloc/misc.c            | 4 ++++
+ modules/json-c/strerror_override.c    | 3 ++-
+ src/mpi/coll/include/coll_impl.h      | 2 +-
+ src/mpi/errhan/dynerrutil.c           | 3 ++-
+ src/mpid/ch4/src/ch4_types.h          | 2 +-
+ src/mpl/src/thread/mpl_thread_posix.c | 2 +-
+ src/util/mpir_strerror.c              | 7 ++++++-
+ 7 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/modules/hwloc/hwloc/misc.c b/modules/hwloc/hwloc/misc.c
+index 6f0b4a5..8bb70fe 100644
+--- a/modules/hwloc/hwloc/misc.c
++++ b/modules/hwloc/hwloc/misc.c
+@@ -131,6 +131,10 @@ hwloc_progname(struct hwloc_topology *topology __hwloc_attribute_unused)
+   name = getprogname(); /* FreeBSD, NetBSD, some Solaris */
+ #elif HAVE_DECL_GETEXECNAME
+   name = getexecname(); /* Solaris */
++#elif defined SST_HG_USE_MERCURY_PTHREAD
++  /* Under SST/Mercury (hgcc) these crt symbols become undefined __offset_*
++   * references in the app DSO; no meaningful program name there anyway. */
++  name = NULL;
+ #elif defined HAVE_PROGRAM_INVOCATION_NAME
+   name = program_invocation_name; /* Glibc. BGQ CNK. */
+   /* could use program_invocation_short_name directly, but we have the code to remove the path below anyway */
+diff --git a/modules/json-c/strerror_override.c b/modules/json-c/strerror_override.c
+index c0a1dcc..2506ff5 100644
+--- a/modules/json-c/strerror_override.c
++++ b/modules/json-c/strerror_override.c
+@@ -5,7 +5,8 @@
+  * Override strerror() to get consistent output across platforms.
+  */
+ 
+-static struct {
++/* Named tag: hgcc (SST) cannot rewrite globals of anonymous struct type. */
++static struct json_c_errno_entry {
+ 	int errno_value;
+ 	const char *errno_str;
+ } errno_list[] = {
+diff --git a/src/mpi/coll/include/coll_impl.h b/src/mpi/coll/include/coll_impl.h
+index b5b576b..b5895f7 100644
+--- a/src/mpi/coll/include/coll_impl.h
++++ b/src/mpi/coll/include/coll_impl.h
+@@ -42,7 +42,7 @@ extern MPIR_Tree_type_t MPIR_Ireduce_tree_type;
+ extern MPIR_Tree_type_t MPIR_Ibcast_tree_type;
+ extern MPIR_Tree_type_t MPIR_Bcast_tree_type;
+ extern void *MPIR_Csel_root;
+-extern char MPII_coll_generic_json[];
++extern const char MPII_coll_generic_json[];
+ 
+ MPIR_Tree_type_t get_tree_type_from_string(const char *tree_str);
+ 
+diff --git a/src/mpi/errhan/dynerrutil.c b/src/mpi/errhan/dynerrutil.c
+index a0b4709..c36b16a 100644
+--- a/src/mpi/errhan/dynerrutil.c
++++ b/src/mpi/errhan/dynerrutil.c
+@@ -59,7 +59,8 @@ struct intcnt {
+     UT_hash_handle hh;
+ };
+ 
+-static struct {
++/* Named tag: hgcc (SST) cannot rewrite globals of anonymous struct type. */
++static struct dynerr_alloc_state {
+     int next;
+     struct intcnt *free;
+     struct intcnt *used;
+diff --git a/src/mpid/ch4/src/ch4_types.h b/src/mpid/ch4/src/ch4_types.h
+index 7b2b4f0..c134ff0 100644
+--- a/src/mpid/ch4/src/ch4_types.h
++++ b/src/mpid/ch4/src/ch4_types.h
+@@ -294,7 +294,7 @@ typedef struct MPIDI_CH4_Global_t {
+     MPIDI_NM_Global_t nm;
+ } MPIDI_CH4_Global_t;
+ extern MPIDI_CH4_Global_t MPIDI_global;
+-extern char MPIDI_coll_generic_json[];
++extern const char MPIDI_coll_generic_json[];
+ #ifdef MPL_USE_DBG_LOGGING
+ extern MPL_dbg_class MPIDI_CH4_DBG_GENERAL;
+ extern MPL_dbg_class MPIDI_CH4_DBG_MAP;
+diff --git a/src/mpl/src/thread/mpl_thread_posix.c b/src/mpl/src/thread/mpl_thread_posix.c
+index 4dd285e..33dc952 100644
+--- a/src/mpl/src/thread/mpl_thread_posix.c
++++ b/src/mpl/src/thread/mpl_thread_posix.c
+@@ -86,7 +86,7 @@ void *MPLI_thread_start(void *arg)
+ void MPL_thread_set_affinity(MPL_thread_id_t thread, int *affinity_arr, int affinity_size,
+                              int *errp)
+ {
+-#if defined(MPL_HAVE_PTHREAD_SETAFFINITY_NP) && defined(MPL_HAVE_CPU_SET_MACROS) && defined(__linux__)
++#if defined(MPL_HAVE_PTHREAD_SETAFFINITY_NP) && defined(MPL_HAVE_CPU_SET_MACROS) && defined(__linux__) && !defined(SST_HG_USE_MERCURY_PTHREAD)
+     /* FIXME: this implementation uses Linux-specific types and macros */
+     int err = MPL_SUCCESS;
+     int proc_idx, set_size = 0;
+diff --git a/src/util/mpir_strerror.c b/src/util/mpir_strerror.c
+index ddefbfe..728f5f9 100644
+--- a/src/util/mpir_strerror.c
++++ b/src/util/mpir_strerror.c
+@@ -16,7 +16,12 @@ int strerror_r(int errnum, char *buf, size_t buflen);
+ /* wrapper for strerror_r to return the buffer used */
+ const char *MPIR_Strerror(int errnum, char *buf, size_t buflen)
+ {
+-#if defined(STRERROR_R_CHAR_P)
++#if defined(SST_HG_USE_MERCURY_PTHREAD)
++    /* Under hgcc, configure probes the real (GNU) headers but the build sees
++     * the POSIX declaration, so STRERROR_R_CHAR_P is unreliable. Accept both. */
++    __typeof__(strerror_r(errnum, buf, buflen)) r = strerror_r(errnum, buf, buflen);
++    return _Generic(r, char *: r, default: buf);
++#elif defined(STRERROR_R_CHAR_P)
+     return strerror_r(errnum, buf, buflen);
+ #else
+     strerror_r(errnum, buf, buflen);

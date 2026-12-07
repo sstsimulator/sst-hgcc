@@ -1,0 +1,95 @@
+From fecddba7dbb1c3afcae40524cb3fceb04686b656 Mon Sep 17 00:00:00 2001
+From: "Justin M. LaPre" <jmlapre@sandia.gov>
+Date: Thu, 3 Dec 2026 12:18:04 -0700
+Subject: [PATCH 4/4] Add build_linux_sst.sh: configure/build MVAPICH 4.1 with
+ hgcc for SST
+
+Out-of-tree build that produces libmpi_nopmi.a. It uses the external Iris
+PMI through the native pmi1 configure options, with --enable-nolocal and
+--with-ch4-shmmods=none.
+
+Usage: [NPROC=n] [SKIP_CONFIGURE=1] ./build_linux_sst.sh [PREFIX] [BUILD_DIR] [INSTALL_DIR]
+The default BUILD_DIR is ./build-sst; pass one explicitly if you build
+elsewhere.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ build_linux_sst.sh | 69 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+ create mode 100755 build_linux_sst.sh
+
+diff --git a/build_linux_sst.sh b/build_linux_sst.sh
+new file mode 100755
+index 0000000..89558b7
+--- /dev/null
++++ b/build_linux_sst.sh
+@@ -0,0 +1,69 @@
++#!/usr/bin/env bash
++# MVAPICH 4.1 (MPICH 4.3 / ch4:ofi) simulator build for SST Mercury, Linux.
++# Usage: ./build_linux_sst.sh [PREFIX] [BUILD_DIR] [INSTALL_DIR]
++#   PREFIX      SST install with hgcc, Iris libpmi/libfabric (default ../install)
++#   BUILD_DIR   out-of-tree build dir (default ./build-sst)
++#   INSTALL_DIR MVAPICH install dir (default $PREFIX/mvapich-4.1)
++# Env: NPROC (default 4), SKIP_CONFIGURE=1 to only re-make.
++set -e
++
++SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++PARENT_DIR="$(cd "$SRC_DIR/.." && pwd)"
++PREFIX="${1:-$PARENT_DIR/install}"
++PREFIX="$(cd "$PREFIX" && pwd)"
++BUILD_DIR="${2:-$SRC_DIR/build-sst}"
++INSTALL_DIR="${3:-$PREFIX/mvapich-4.1}"
++mkdir -p "$BUILD_DIR"
++BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
++
++for bin in hgcc hg++; do
++  [ -x "$PREFIX/bin/$bin" ] || { echo "Error: $PREFIX/bin/$bin not found."; exit 1; }
++done
++export PATH="$PREFIX/bin:$PATH"
++
++EXT_LIB="$PREFIX/lib/sst-elements-library/ext"
++LDFLAGS_SIM="${LDFLAGS:+$LDFLAGS }-L$EXT_LIB -Wl,--as-needed -Wl,--allow-shlib-undefined"
++
++export SST_HG_DELETE_TEMPS=0
++REPLACEMENTS="pthread.h,unistd.h,linux/limits.h,signal.h,stdio.h,stdlib.h,sys/cdefs.h"
++CXXFLAGS_SIM="--disable-mpi --replacements $REPLACEMENTS -DSST_HG_USE_MERCURY_PTHREAD -fPIC -I$PREFIX/include"
++# hgcc's global-variable rewriter spells _Bool as "bool"; make that valid C.
++CFLAGS_SIM="$CXXFLAGS_SIM -include stdbool.h"
++
++cd "$BUILD_DIR"
++if [ "${SKIP_CONFIGURE:-0}" != 1 ]; then
++  CFLAGS="$CFLAGS_SIM" CXXFLAGS="$CXXFLAGS_SIM" LDFLAGS="$LDFLAGS_SIM" \
++  CC="$PREFIX/bin/hgcc" CXX="$PREFIX/bin/hg++" \
++  "$SRC_DIR/configure" --prefix="$INSTALL_DIR" \
++      --host=x86_64-pc-none \
++      --with-device=ch4:ofi --with-ch4-shmmods=none --enable-nolocal \
++      --with-libfabric-include="$PREFIX/include" --with-libfabric-lib="$EXT_LIB" \
++      --with-pmi=pmi1 --with-pmi1="$PREFIX" --with-pmi1-include="$PREFIX/include/iris" --with-pmi1-lib="$EXT_LIB" \
++      --with-pm=no \
++      --with-hwloc=embedded \
++      --disable-fortran --disable-cxx --disable-romio \
++      --disable-shared --enable-static \
++      pac_cv_prog_c_weak_symbols="pragma weak" \
++      pac_cv_attr_weak=yes pac_cv_attr_weak_alias=yes \
++      ac_cv_lib_pmi_PMI_Init=yes ac_cv_lib_pmi___PMI_Init=yes ac_cv_func_PMI_Init=yes \
++      ac_cv_lib_fabric_fi_getinfo=yes ac_cv_lib_fabric___fi_getinfo=yes \
++      ac_cv_func_mmap=yes ac_cv_func_munmap=yes \
++      ac_cv_func_signal=yes ac_cv_func_rand=yes ac_cv_func_srand=yes
++
++  # hgcc output is a Mercury DSO, not a recognized host triple: teach libtool.
++  find . -name libtool -type f | while read -r f; do
++    sed -i -e 's/\*-\*-linux\*)/*-*-linux*|*-pc-none*)/g' \
++           -e 's/^hardcode_action=$/hardcode_action=unsupported/' "$f"
++  done
++fi
++
++make -j"${NPROC:-4}"
++make install
++
++# libmpi_nopmi.a: hgcc --mpi links this with --whole-archive next to SST's libpmi.
++LIBMPI="$INSTALL_DIR/lib/libmpi.a"
++LIBMPI_NOPMI="$INSTALL_DIR/lib/libmpi_nopmi.a"
++cp -f "$LIBMPI" "$LIBMPI_NOPMI"
++ar t "$LIBMPI_NOPMI" | grep -E '^(simple_pmi|pmi_v1|pmi_v2|pmi_wire|pmi_msg|pmi_util|pmi_common|pmix)\.o$' \
++  | while read -r m; do ar -d "$LIBMPI_NOPMI" "$m"; done || true
++echo "MVAPICH 4.1 build complete: $INSTALL_DIR"
